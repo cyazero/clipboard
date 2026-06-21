@@ -3,6 +3,7 @@ package org.example.controller;
 import org.apache.commons.io.FileUtils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -13,6 +14,7 @@ import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
+import javax.servlet.http.HttpServletRequest;
 import java.io.*;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -44,7 +46,7 @@ public class ClipboardController {
     @Value("${aes.secret.key:defaultSecretKey12345678901234567890}")
     private String serverAesKey;
 
-    private static final byte[] PBKDF2_SALT = "FixedSaltValue123".getBytes();
+    private static final byte[] PBKDF2_SALT = "FixedSaltValue123".getBytes(StandardCharsets.UTF_8);
 
     static {
         try {
@@ -188,7 +190,8 @@ public class ClipboardController {
 
     @PostMapping("/uploadText")
     public ResponseEntity<String> uploadText(
-            @RequestParam("text") String text) {
+            @RequestParam("text") String text,
+            @RequestParam(required = false) String fileName) {
 
         try {
             long currentTotalSize = calculateTotalFileSize();
@@ -211,8 +214,8 @@ public class ClipboardController {
             byte[] decrypted = decrypt(ciphertext, serverAesKey, iv);
             String decryptedText = new String(decrypted);
 
-            String fileName = saveTextToFile(decryptedText);
-            return ResponseEntity.ok("Saved successfully: " + fileName);
+            String savedFileName = saveTextToFile(decryptedText, fileName);
+            return ResponseEntity.ok("Saved successfully: " + savedFileName);
         } catch (Exception e) {
             return ResponseEntity.status(500).body("文本处理失败: " + e.getMessage());
         }
@@ -317,7 +320,7 @@ public class ClipboardController {
     }
 
     @GetMapping("/files/{fileName}")
-    public ResponseEntity<byte[]> getFile(@PathVariable String fileName) {
+    public ResponseEntity<?> getFile(@PathVariable String fileName, HttpServletRequest request) {
         try {
             // 对文件名进行URL解码
             String decodedFileName = URLDecoder.decode(fileName, StandardCharsets.UTF_8.name());
@@ -331,25 +334,58 @@ public class ClipboardController {
                 }
             }
 
+            long fileSize = file.length();
+            String contentType = getContentType(file.toPath());
+            if (contentType == null) contentType = "application/octet-stream";
+            MediaType mediaType = MediaType.parseMediaType(contentType);
+
+            // 解析 Range 请求头
+            String rangeHeader = request.getHeader("Range");
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                String[] ranges = rangeHeader.substring(6).split(",")[0].split("-");
+                long start = ranges[0].isEmpty() ? 0 : Long.parseLong(ranges[0]);
+                long end = (ranges.length > 1 && !ranges[1].isEmpty())
+                        ? Math.min(Long.parseLong(ranges[1]), fileSize - 1)
+                        : fileSize - 1;
+
+                if (start >= fileSize || start < 0) {
+                    HttpHeaders headers = new HttpHeaders();
+                    headers.setContentType(mediaType);
+                    headers.set("Content-Range", "bytes */" + fileSize);
+                    return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            .headers(headers).build();
+                }
+
+                long contentLength = end - start + 1;
+                byte[] data = new byte[(int) contentLength];
+                try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                    raf.seek(start);
+                    raf.readFully(data);
+                }
+
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(mediaType);
+                headers.set("Content-Range", "bytes " + start + "-" + end + "/" + fileSize);
+                headers.set("Accept-Ranges", "bytes");
+                headers.setContentLength(contentLength);
+                headers.set(HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"" + java.net.URLEncoder.encode(file.getName(), "UTF-8") + "\"");
+
+                return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
+                        .headers(headers).body(data);
+            }
+
+            // 非 Range 请求：返回完整文件
             byte[] fileContent = Files.readAllBytes(file.toPath());
 
-            byte[] iv = new byte[16];
-            new Random().nextBytes(iv);
-
-            byte[] encrypted = encrypt(fileContent, serverAesKey, iv);
-
-            byte[] result = new byte[iv.length + encrypted.length];
-            System.arraycopy(iv, 0, result, 0, iv.length);
-            System.arraycopy(encrypted, 0, result, iv.length, encrypted.length);
-
             HttpHeaders headers = new HttpHeaders();
-            headers.add(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=" + fileName);
-            String contentType = getContentType(file.toPath());
+            headers.setContentType(mediaType);
+            headers.set("Accept-Ranges", "bytes");
+            headers.setContentLength(fileSize);
+            headers.set(HttpHeaders.CONTENT_DISPOSITION,
+                    "attachment; filename=\"" + java.net.URLEncoder.encode(file.getName(), "UTF-8") + "\"");
 
-            return ResponseEntity.ok()
-                    .headers(headers)
-                    .contentType(MediaType.parseMediaType(contentType != null ? contentType : "application/octet-stream"))
-                    .body(result);
+            return ResponseEntity.ok().headers(headers).body(fileContent);
         } catch (Exception e) {
             return ResponseEntity.status(500).build();
         }
@@ -410,12 +446,23 @@ public class ClipboardController {
         return ResponseEntity.status(404).body("文件不存在");
     }
 
-    private String saveTextToFile(String text) throws IOException {
+    private String saveTextToFile(String text, String customFileName) throws IOException {
         Path savePath = Paths.get(SAVE_DIR);
         if (!Files.exists(savePath)) Files.createDirectories(savePath);
 
-        String timestamp = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date());
-        String fileName = "text_" + timestamp + ".txt";
+        String fileName;
+        if (customFileName != null && !customFileName.trim().isEmpty()) {
+            // 使用用户提供的文件名，确保以 .txt 结尾
+            String trimmed = customFileName.trim();
+            if (!trimmed.toLowerCase().endsWith(".txt")) {
+                trimmed += ".txt";
+            }
+            fileName = trimmed;
+        } else {
+            // 自动生成文件名
+            String timestamp = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date());
+            fileName = "text_" + timestamp + ".txt";
+        }
         File file = getUniqueFilePath(savePath, fileName).toFile();
 
         try (FileOutputStream fos = new FileOutputStream(file)) {
